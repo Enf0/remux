@@ -406,7 +406,9 @@ pub struct DiscoverQuery {
     pub watch_region: Option<String>,
     pub with_genres: Option<String>,
     pub with_keywords: Option<String>,
+    #[serde(rename = "with_runtime.gte")]
     pub with_runtime_gte: Option<u32>,
+    #[serde(rename = "with_runtime.lte")]
     pub with_runtime_lte: Option<u32>,
     pub with_original_language: Option<String>,
     pub without_genres: Option<String>,
@@ -426,23 +428,33 @@ pub struct DiscoverQuery {
     pub region: Option<String>,
     pub certification_country: Option<String>,
     pub certification: Option<String>,
+    #[serde(rename = "certification.lte")]
     pub certification_lte: Option<String>,
+    #[serde(rename = "certification.gte")]
     pub certification_gte: Option<String>,
     pub include_adult: Option<bool>,
     pub include_video: Option<bool>,
     pub primary_release_year: Option<u32>,
+    #[serde(rename = "primary_release_date.gte")]
     pub primary_release_date_gte: Option<String>,
+    #[serde(rename = "primary_release_date.lte")]
     pub primary_release_date_lte: Option<String>,
+    #[serde(rename = "release_date.gte")]
     pub release_date_gte: Option<String>,
+    #[serde(rename = "release_date.lte")]
     pub release_date_lte: Option<String>,
     pub with_release_type: Option<String>,
     pub year: Option<u32>,
 
     // TV-specific parameters
     pub first_air_date_year: Option<u32>,
+    #[serde(rename = "first_air_date.gte")]
     pub first_air_date_gte: Option<String>,
+    #[serde(rename = "first_air_date.lte")]
     pub first_air_date_lte: Option<String>,
+    #[serde(rename = "air_date.gte")]
     pub air_date_gte: Option<String>,
+    #[serde(rename = "air_date.lte")]
     pub air_date_lte: Option<String>,
     pub screened_theatrically: Option<bool>,
 }
@@ -776,6 +788,28 @@ impl Endpoint for AllMovieWatchProvidersEndpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// TMDB names its range filters with a dot (`primary_release_date.lte`);
+    /// sent under the field's own name, a filter is silently ignored.
+    #[test]
+    fn discover_range_filters_use_tmdbs_dotted_names() {
+        let query = serde_urlencoded::to_string(DiscoverQuery {
+            vote_count_gte: Some(10),
+            primary_release_date_lte: Some("2026-12-06".into()),
+            first_air_date_lte: Some("2026-12-06".into()),
+            with_runtime_gte: Some(60),
+            ..Default::default()
+        })
+        .unwrap();
+        for param in [
+            "vote_count.gte=10",
+            "primary_release_date.lte=2026-12-06",
+            "first_air_date.lte=2026-12-06",
+            "with_runtime.gte=60",
+        ] {
+            assert!(query.contains(param), "{param} in {query}");
+        }
+    }
 
     #[test]
     fn youtube_trailers_put_the_language_and_official_ones_first() {
