@@ -167,6 +167,66 @@ pub(crate) struct ResolvedPlaybackCodecs {
 
 /// The audio track FFmpeg will map: the explicitly selected stream index,
 /// otherwise the first audio track.
+/// Where Remux's MediaStream `index` sits among the input file's own
+/// streams of `kind`, from 0 in index order: the `N` of ffmpeg's `0:a:N` or
+/// `0:s:N`. A Remux index is never handed to ffmpeg as an input stream index:
+/// a client may hold one from an earlier answer (before the probe, streams
+/// are numbered from a RemuxDB entry or the file name), and an external
+/// subtitle has no stream in the input at all. `None` when `source` (the
+/// probe the transcode runs on) has no embedded stream of `kind` at `index`.
+pub(crate) fn input_stream_position(
+    source: &api::MediaSourceInfo,
+    index: i64,
+    kind: api::MediaStreamType,
+) -> Option<usize> {
+    let mut indexes: Vec<i64> = source
+        .media_streams
+        .iter()
+        .filter(|s| s.type_ == kind && !s.is_external)
+        .map(|s| s.index)
+        .collect();
+    indexes.sort_unstable();
+    indexes
+        .iter()
+        .position(|&i| i == index)
+}
+
+/// The audio track a transcode maps, as [`input_stream_position`]: the one
+/// asked for when the probe has it as an embedded audio stream, else the
+/// source's default audio stream, else its first. `None` without probe data
+/// or audio streams.
+pub(crate) fn input_audio_position(
+    probe: Option<&api::MediaSourceInfo>,
+    requested: Option<i64>,
+) -> Option<usize> {
+    let probe = probe?;
+    let audio = |s: &&api::MediaStream| {
+        s.type_ == api::MediaStreamType::Audio && !s.is_external
+    };
+    requested
+        .filter(|index| *index >= 0)
+        .and_then(|index| {
+            input_stream_position(probe, index, api::MediaStreamType::Audio)
+        })
+        .or_else(|| {
+            probe
+                .media_streams
+                .iter()
+                .filter(audio)
+                .find(|s| s.is_default)
+                .and_then(|s| {
+                    input_stream_position(probe, s.index, api::MediaStreamType::Audio)
+                })
+        })
+        .or_else(|| {
+            probe
+                .media_streams
+                .iter()
+                .any(|s| audio(&s))
+                .then_some(0)
+        })
+}
+
 pub(crate) fn selected_audio_stream(
     source: &api::MediaSourceInfo,
     audio_stream_index: Option<i64>,
@@ -814,6 +874,73 @@ pub(crate) fn apply_subtitle_delivery(
 mod tests {
     use super::*;
     use remux_sdks::remux::VideoContainer;
+
+    /// A Blu-ray remux as probed: video 0, DTS-HD
+    /// MA 1, PGS subtitles 2-25, then an add-on WebVTT. The add-on English
+    /// subtitle replaces the English PGS (2), so PlaybackInfo lists no 2.
+    fn remux_with_pgs() -> api::MediaSourceInfo {
+        let stream = |index: i64, type_: api::MediaStreamType| api::MediaStream {
+            index,
+            type_,
+            ..Default::default()
+        };
+        let mut streams = vec![
+            stream(0, api::MediaStreamType::Video),
+            stream(1, api::MediaStreamType::Audio),
+        ];
+        streams.extend((2..=25).map(|i| stream(i, api::MediaStreamType::Subtitle)));
+        streams.push(api::MediaStream {
+            is_external: true,
+            ..stream(26, api::MediaStreamType::Subtitle)
+        });
+        api::MediaSourceInfo {
+            media_streams: streams,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_remux_index_maps_to_its_place_among_the_inputs_streams_of_its_kind() {
+        let probe = remux_with_pgs();
+        let audio = api::MediaStreamType::Audio;
+        let subtitle = api::MediaStreamType::Subtitle;
+        assert_eq!(input_stream_position(&probe, 1, audio), Some(0));
+        assert_eq!(input_stream_position(&probe, 2, subtitle), Some(0));
+        assert_eq!(input_stream_position(&probe, 3, subtitle), Some(1));
+        // Index 2 is a PGS track, not audio; 26 is an add-on file.
+        assert_eq!(input_stream_position(&probe, 2, audio), None);
+        assert_eq!(input_stream_position(&probe, 26, subtitle), None);
+    }
+
+    #[test]
+    fn an_audio_index_from_another_numbering_falls_back_to_the_files_audio() {
+        let probe = remux_with_pgs();
+        // AudioStreamIndex=2 came from the answer before the probe, where a
+        // RemuxDB entry listed the DTS track at 2: in the file 2 is a PGS
+        // subtitle, so ffmpeg got `-map 0:2` and failed. Now: its audio.
+        assert_eq!(input_audio_position(Some(&probe), Some(2)), Some(0));
+        assert_eq!(input_audio_position(Some(&probe), Some(1)), Some(0));
+        assert_eq!(input_audio_position(Some(&probe), None), Some(0));
+        assert_eq!(input_audio_position(None, Some(1)), None);
+
+        let mut two = probe.clone();
+        two.media_streams
+            .insert(
+                2,
+                api::MediaStream {
+                    index: 27,
+                    type_: api::MediaStreamType::Audio,
+                    is_default: true,
+                    ..Default::default()
+                },
+            );
+        assert_eq!(input_audio_position(Some(&two), Some(27)), Some(1));
+        assert_eq!(
+            input_audio_position(Some(&two), Some(5)),
+            Some(1),
+            "the default"
+        );
+    }
 
     /// A source with no video stream routes to its own transcode branch, which
     /// builds its own URL. That URL is what the client fetches next, so it has

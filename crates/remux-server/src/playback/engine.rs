@@ -621,7 +621,13 @@ pub struct TranscodeParams {
     pub video_bitrate: Option<u32>,
     pub audio_bitrate: Option<u32>,
     pub audio_channels: Option<u32>,
+    /// The audio track, counted among the input's audio streams (`0:a:N`),
+    /// not Remux's MediaStream index: see
+    /// [`crate::playback::decision::input_audio_position`].
     pub audio_stream_index: Option<i32>,
+    /// The subtitle to burn in, counted among the input's subtitle streams
+    /// (`0:s:N`), not Remux's MediaStream index: see
+    /// [`crate::playback::decision::input_stream_position`].
     pub subtitle_stream_index: Option<i32>,
     pub burn_subtitle: bool,
     /// Native dimensions of the subtitle bitmap (PGS canvas size), used to
@@ -866,19 +872,19 @@ fn build_cpu_overlay_complex(
     if main_video.is_empty() {
         match hw_suffix {
             Some(suf) => format!(
-                "[0:{sub_idx}]{sub_preproc}[sub];[0:v:0][sub]{overlay}[vraw];[vraw]{suf}[v]"
+                "[0:s:{sub_idx}]{sub_preproc}[sub];[0:v:0][sub]{overlay}[vraw];[vraw]{suf}[v]"
             ),
             None => {
-                format!("[0:{sub_idx}]{sub_preproc}[sub];[0:v:0][sub]{overlay}[v]")
+                format!("[0:s:{sub_idx}]{sub_preproc}[sub];[0:v:0][sub]{overlay}[v]")
             }
         }
     } else {
         match hw_suffix {
             Some(suf) => format!(
-                "[0:{sub_idx}]{sub_preproc}[sub];[0:v:0]{main_video}[main];[main][sub]{overlay}[vraw];[vraw]{suf}[v]"
+                "[0:s:{sub_idx}]{sub_preproc}[sub];[0:v:0]{main_video}[main];[main][sub]{overlay}[vraw];[vraw]{suf}[v]"
             ),
             None => format!(
-                "[0:{sub_idx}]{sub_preproc}[sub];[0:v:0]{main_video}[main];[main][sub]{overlay}[v]"
+                "[0:s:{sub_idx}]{sub_preproc}[sub];[0:v:0]{main_video}[main];[main][sub]{overlay}[v]"
             ),
         }
     }
@@ -1207,7 +1213,7 @@ pub(crate) fn build_hls_args(params: &TranscodeParams) -> Vec<String> {
                     params.max_height,
                 );
                 format!(
-                    "[0:{sub_idx}]{sub_preproc},{sub_upload}[sub];\
+                    "[0:s:{sub_idx}]{sub_preproc},{sub_upload}[sub];\
                      [0:v:0]{main_video}[vmain];\
                      [vmain][sub]{overlay_qsv}[v]"
                 )
@@ -1230,7 +1236,7 @@ pub(crate) fn build_hls_args(params: &TranscodeParams) -> Vec<String> {
             args.extend(["-filter_complex".into(), filter]);
             args.extend(["-map".into(), "[v]".into()]);
             if let Some(audio_idx) = params.audio_stream_index {
-                args.extend(["-map".into(), format!("0:{}", audio_idx)]);
+                args.extend(["-map".into(), format!("0:a:{}", audio_idx)]);
             } else {
                 args.extend(["-map".into(), "0:a?".into()]);
             }
@@ -1308,7 +1314,17 @@ pub(crate) fn build_hls_args(params: &TranscodeParams) -> Vec<String> {
                 "-map".into(),
                 "0:v:0".into(),
                 "-map".into(),
-                format!("0:{}", audio_idx),
+                format!("0:a:{}", audio_idx),
+            ]);
+        } else {
+            // Explicit even without a track: ffmpeg's default selection
+            // would also take a text subtitle into the output (as WebVTT or
+            // mov_text); subtitles reach clients separately.
+            args.extend([
+                "-map".into(),
+                "0:v:0?".into(),
+                "-map".into(),
+                "0:a:0?".into(),
             ]);
         }
     }
@@ -1805,7 +1821,13 @@ pub struct ProgressiveTranscodeParams {
     pub video_bitrate: Option<u32>,
     pub audio_bitrate: Option<u32>,
     pub audio_channels: Option<u32>,
+    /// The audio track, counted among the input's audio streams (`0:a:N`),
+    /// not Remux's MediaStream index: see
+    /// [`crate::playback::decision::input_audio_position`].
     pub audio_stream_index: Option<i32>,
+    /// The subtitle to burn in, counted among the input's subtitle streams
+    /// (`0:s:N`), not Remux's MediaStream index: see
+    /// [`crate::playback::decision::input_stream_position`].
     pub subtitle_stream_index: Option<i32>,
     pub burn_subtitle: bool,
     pub subtitle_width: Option<u32>,
@@ -2040,7 +2062,7 @@ pub(crate) fn build_progressive_args(
                 let main_video =
                     build_vaapi_main_video(accel, treatment, &tonemap, out_w, out_h);
                 format!(
-                    "[0:{sub_idx}]{sub_preproc},{sub_upload}[sub];\
+                    "[0:s:{sub_idx}]{sub_preproc},{sub_upload}[sub];\
                      [0:v:0]{main_video}[vmain];\
                      [vmain][sub]{overlay_qsv}[v]"
                 )
@@ -2063,7 +2085,7 @@ pub(crate) fn build_progressive_args(
             args.extend(["-filter_complex".into(), filter]);
             args.extend(["-map".into(), "[v]".into()]);
             if let Some(audio_idx) = params.audio_stream_index {
-                args.extend(["-map".into(), format!("0:{}", audio_idx)]);
+                args.extend(["-map".into(), format!("0:a:{}", audio_idx)]);
             } else {
                 args.extend(["-map".into(), "0:a?".into()]);
             }
@@ -2122,7 +2144,17 @@ pub(crate) fn build_progressive_args(
                 "-map".into(),
                 "0:v:0".into(),
                 "-map".into(),
-                format!("0:{}", audio_idx),
+                format!("0:a:{}", audio_idx),
+            ]);
+        } else {
+            // Explicit even without a track: ffmpeg's default selection
+            // would also take a text subtitle into the output (as WebVTT or
+            // mov_text); subtitles reach clients separately.
+            args.extend([
+                "-map".into(),
+                "0:v:0?".into(),
+                "-map".into(),
+                "0:a:0?".into(),
             ]);
         }
     }
@@ -3688,7 +3720,7 @@ mod tests {
         });
 
         assert!(args_contains(&args, "-vf"));
-        assert_eq!(mapped_streams(&args), ["0:v:0", "0:1"]);
+        assert_eq!(mapped_streams(&args), ["0:v:0", "0:a:1"]);
     }
 
     #[test]
@@ -3754,7 +3786,7 @@ mod tests {
         let fc = arg_after(&args, "-filter_complex").expect("-filter_complex missing");
         assert!(fc.contains("overlay"), "filter_complex: {fc}");
         assert!(
-            fc.contains("[0:2]"),
+            fc.contains("[0:s:2]"),
             "filter_complex should reference sub stream: {fc}"
         );
         // map [v] output label
@@ -5175,7 +5207,34 @@ mod tests {
         });
 
         assert!(args_contains(&args, "-vf"));
-        assert_eq!(mapped_streams(&args), ["0:v:0", "0:1"]);
+        assert_eq!(mapped_streams(&args), ["0:v:0", "0:a:1"]);
+    }
+
+    /// Without an audio track the output still maps explicitly, so ffmpeg's
+    /// default selection can't add a (text) subtitle stream to it: subtitles
+    /// reach clients separately.
+    #[test]
+    fn output_without_an_audio_track_maps_no_subtitle() {
+        let hls =
+            build_hls_args(&default_hls(PathBuf::from("/tmp/test_hls_no_audio_track")));
+        assert_eq!(mapped_streams(&hls), ["0:v:0?", "0:a:0?"]);
+        let progressive = build_progressive_args(&default_progressive());
+        assert_eq!(mapped_streams(&progressive), ["0:v:0?", "0:a:0?"]);
+    }
+
+    /// The burned-in subtitle is picked among the input's subtitle streams.
+    #[test]
+    fn burned_subtitle_is_picked_among_the_input_subtitles() {
+        let args = build_hls_args(&TranscodeParams {
+            video_codec: "libx264".into(),
+            burn_subtitle: true,
+            subtitle_stream_index: Some(1),
+            audio_stream_index: Some(0),
+            ..default_hls(PathBuf::from("/tmp/test_burn_position"))
+        });
+        let fc = arg_after(&args, "-filter_complex").expect("-filter_complex missing");
+        assert!(fc.starts_with("[0:s:1]"), "filter_complex: {fc}");
+        assert_eq!(mapped_streams(&args), ["[v]", "0:a:0"]);
     }
 
     #[test]
@@ -5188,7 +5247,7 @@ mod tests {
             ..default_progressive()
         });
 
-        assert_eq!(mapped_streams(&args), ["0:v:0", "0:1"]);
+        assert_eq!(mapped_streams(&args), ["0:v:0", "0:a:1"]);
     }
 
     #[test]

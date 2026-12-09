@@ -714,6 +714,35 @@ async fn create_hls_session(
         // known; a live stream has no first segment to wait for and starts now.
         let _session_clone = session.clone();
         let encoding_opts = encoding_opts_hls.clone();
+        // ffmpeg gets each track by its place among the input's own streams
+        // of its kind, from the probe this session runs on: the client's
+        // index may come from an answer before that probe, or name an
+        // external subtitle, which can't be burned in from the input.
+        let probe = resolved_media
+            .probe_data
+            .as_ref();
+        let audio_position = crate::playback::decision::input_audio_position(
+            probe,
+            q.audio_stream_index
+                .map(i64::from),
+        )
+        .map(|p| p as i32);
+        let burn_position = q
+            .subtitle_stream_index
+            .filter(|_| burn_subtitle)
+            .and_then(|index| {
+                probe.and_then(|p| {
+                    crate::playback::decision::input_stream_position(
+                        p,
+                        i64::from(index),
+                        api::MediaStreamType::Subtitle,
+                    )
+                })
+            })
+            .map(|p| p as i32);
+        if burn_subtitle && burn_position.is_none() {
+            warn!(subtitle_stream_index = ?q.subtitle_stream_index, "subtitle to burn in is not a stream of the input; transcoding without it");
+        }
         let params = crate::playback::engine::TranscodeParams {
             input_url,
             input_is_hls: resolved_media.probes_as_hls(),
@@ -737,14 +766,9 @@ async fn create_hls_session(
                 .audio_bit_rate
                 .map(|v| v as u32),
             audio_channels,
-            audio_stream_index: q
-                .audio_stream_index
-                .map(|v| v as i32)
-                .filter(|&v| v >= 0),
-            subtitle_stream_index: q
-                .subtitle_stream_index
-                .map(|v| v as i32),
-            burn_subtitle,
+            audio_stream_index: audio_position,
+            subtitle_stream_index: burn_position,
+            burn_subtitle: burn_subtitle && burn_position.is_some(),
             subtitle_width: None,
             subtitle_height: None,
             encoding_preset: encoding_opts.encoding_preset,

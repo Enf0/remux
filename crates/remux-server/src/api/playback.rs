@@ -3,7 +3,7 @@ use anyhow::anyhow;
 use axum::Json;
 
 use super::subtitles::{
-    SidecarSubtitleRoute, SubtitleDedupSettings, append_external_subtitles,
+    SidecarSubtitleRoute, SubtitleDedupSettings, append_external_subtitles_from,
     drop_unsupported_embedded_subtitles_with_external_match,
     filter_external_subtitles_for_source, inject_sidecar_subtitles, local_sidecars,
     provider_filename, push_local_sidecars, save_sidecar_subtitle_routes,
@@ -57,6 +57,9 @@ struct SourceExtras {
     /// Addon subtitles fetched for this source's release, before language
     /// capping and dedup.
     external_subtitles: Vec<crate::addons::SubtitleInfo>,
+    /// Where external subtitles start: after every stream the probe found
+    /// (`sidecar_block_start`), before any is dropped for the device.
+    external_start: Option<i64>,
     /// The candidate stream as listed.
     stream_id: Uuid,
     /// The stream probed for the candidate; differs from `stream_id` after a
@@ -1030,7 +1033,7 @@ async fn items_playbackinfo_inner(
                     .cloned(),
             );
         }
-        let routes = inject_sidecar_subtitles(&mut source, sidecars);
+        let routes = inject_sidecar_subtitles(&mut source, sidecars, sidecar_start);
         let subtitle_source_id = source.id;
 
         apply_subtitle_delivery(
@@ -1135,6 +1138,7 @@ async fn items_playbackinfo_inner(
         source_extras.push(SourceExtras {
             subtitle_routes: (subtitle_source_id, routes),
             external_subtitles,
+            external_start: sidecar_start,
             stream_id: stream.id,
             effective_stream_id: effective_stream.id,
             effective_release: Release::of(&effective_stream),
@@ -1153,8 +1157,9 @@ async fn items_playbackinfo_inner(
         .iter_mut()
         .zip(&source_extras)
     {
-        append_external_subtitles(
-            std::slice::from_mut(source),
+        append_external_subtitles_from(
+            source,
+            extras.external_start,
             &extras.external_subtitles,
             &subtitle_languages,
             sort_device_profile.as_ref(),
@@ -2171,6 +2176,26 @@ async fn videos_stream_inner(
         source_video_codec.as_deref(),
         source_video_stream.and_then(crate::playback::probe::stream_bit_depth),
     );
+    // As the HLS session: tracks by their place among the input's streams.
+    let burn_position = q
+        .subtitle_stream_index
+        .filter(|_| burn_subtitle_prog)
+        .and_then(|index| {
+            media
+                .probe_data
+                .as_ref()
+                .and_then(|p| {
+                    crate::playback::decision::input_stream_position(
+                        p,
+                        i64::from(index),
+                        api::MediaStreamType::Subtitle,
+                    )
+                })
+        })
+        .map(|p| p as i32);
+    if burn_subtitle_prog && burn_position.is_none() {
+        warn!(subtitle_stream_index = ?q.subtitle_stream_index, "subtitle to burn in is not a stream of the input; transcoding without it");
+    }
     let params = crate::playback::engine::ProgressiveTranscodeParams {
         input_url: url,
         input_is_hls: media.probes_as_hls(),
@@ -2198,14 +2223,16 @@ async fn videos_stream_inner(
         audio_channels: q
             .audio_channels
             .map(|v| v as u32),
-        audio_stream_index: q
-            .audio_stream_index
-            .map(|v| v as i32)
-            .filter(|&v| v >= 0),
-        subtitle_stream_index: q
-            .subtitle_stream_index
-            .map(|v| v as i32),
-        burn_subtitle: burn_subtitle_prog,
+        audio_stream_index: crate::playback::decision::input_audio_position(
+            media
+                .probe_data
+                .as_ref(),
+            q.audio_stream_index
+                .map(i64::from),
+        )
+        .map(|p| p as i32),
+        subtitle_stream_index: burn_position,
+        burn_subtitle: burn_subtitle_prog && burn_position.is_some(),
         subtitle_width: None,
         subtitle_height: None,
         encoding_preset: encoding_opts.encoding_preset,

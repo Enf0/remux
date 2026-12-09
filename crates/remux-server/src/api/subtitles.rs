@@ -1394,13 +1394,17 @@ async fn local_sidecar_response(
 pub(crate) fn inject_sidecar_subtitles(
     source: &mut api::MediaSourceInfo,
     subtitles: Vec<crate::addons::SubtitleInfo>,
+    start: Option<i64>,
 ) -> Vec<SidecarSubtitleRoute> {
+    // Never below `start` (`sidecar_block_start`): an embedded stream dropped
+    // for the device keeps its index, which is the file's own.
     let next_idx = source
         .media_streams
         .iter()
         .map(|stream| stream.index)
         .max()
-        .map_or(0, |index| index + 1);
+        .map_or(0, |index| index + 1)
+        .max(start.unwrap_or(0));
 
     subtitles
         .into_iter()
@@ -1708,10 +1712,17 @@ async fn subtitles_stream_inner(
             // but are not present in the source's probe data. Include their
             // advertised indexes so the requested add-on matches the selected
             // menu entry.
+            // As PlaybackInfo numbers them: never below the end of the probe.
+            let file_end = source
+                .probe_data
+                .as_ref()
+                .and_then(sidecar_block_start)
+                .unwrap_or(0);
             let next_idx = next_external_subtitle_index(
                 embedded_indices
                     .iter()
-                    .copied(),
+                    .copied()
+                    .chain((file_end > 0).then_some(file_end - 1)),
                 sidecar_routes
                     .as_deref()
                     .into_iter()
@@ -2101,11 +2112,9 @@ pub(crate) fn filter_external_subtitles_for_source<'a>(
     .collect()
 }
 
-/// Add prefetched subtitles to real-probed sources. Only called from
-/// PlaybackInfo — Items detail shows only the sidecar block (see
-/// `local_sidecars`), which comes before these, so their index alignment
-/// only has to hold within a single PlaybackInfo response and the download
-/// endpoint that follows it.
+/// [`append_external_subtitles_from`] for several sources, numbered after
+/// each one's listed streams; the form the tests use.
+#[cfg(test)]
 pub(crate) fn append_external_subtitles(
     media_sources: &mut [api::MediaSourceInfo],
     subs: &[crate::addons::SubtitleInfo],
@@ -2116,15 +2125,49 @@ pub(crate) fn append_external_subtitles(
     dedup: SubtitleDedupSettings,
 ) {
     for source in media_sources.iter_mut() {
+        append_external_subtitles_from(
+            source,
+            None,
+            subs,
+            sub_langs,
+            device_profile,
+            item_id,
+            api_key,
+            dedup,
+        );
+    }
+}
+
+/// Add prefetched subtitles to a real-probed source. Only called from
+/// PlaybackInfo — Items detail shows only the sidecar block (see
+/// `local_sidecars`), which comes before these, so their index alignment
+/// only has to hold within a single PlaybackInfo response and the download
+/// endpoint that follows it. Numbered from `start` at the least
+/// (`sidecar_block_start`): after every stream the probe found, as Jellyfin
+/// numbers external subtitles, so an embedded stream dropped for the device
+/// never lends its index (the file's own) to an add-on subtitle.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn append_external_subtitles_from(
+    source: &mut api::MediaSourceInfo,
+    start: Option<i64>,
+    subs: &[crate::addons::SubtitleInfo],
+    sub_langs: &[String],
+    device_profile: Option<&api::DeviceProfile>,
+    item_id: Uuid,
+    api_key: &str,
+    dedup: SubtitleDedupSettings,
+) {
+    {
         if !has_real_probe_data(source) {
-            continue;
+            return;
         }
         let next_idx = source
             .media_streams
             .iter()
             .map(|s| s.index)
             .max()
-            .map_or(0, |m| m + 1);
+            .map_or(0, |m| m + 1)
+            .max(start.unwrap_or(0));
 
         let scored = filter_external_subtitles_for_source(
             source,
@@ -2542,7 +2585,7 @@ mod tests {
             ai_translated: None,
         }];
 
-        let routes = inject_sidecar_subtitles(&mut source, subtitles);
+        let routes = inject_sidecar_subtitles(&mut source, subtitles, None);
 
         assert_eq!(routes.len(), 1);
         assert_eq!(routes[0].index, 3);
@@ -2558,6 +2601,64 @@ mod tests {
     #[test]
     fn external_subtitles_follow_sidecars() {
         assert_eq!(next_external_subtitle_index([0, 1], [2]), 3);
+    }
+
+    /// A 4K mkv as PlaybackInfo kept it for a remote source: video 0,
+    /// audio 1-4; its five embedded text subtitles (5-9) are dropped, since a
+    /// remote file's text subtitles can't be extracted or burned in. An add-on
+    /// subtitle must not take index 5, which is the file's own French track.
+    #[test]
+    fn external_subtitles_start_after_every_probed_stream() {
+        let mut source = api::MediaSourceInfo {
+            id: Uuid::new_v4(),
+            media_streams: (0..=4)
+                .map(|index| api::MediaStream {
+                    index,
+                    type_: if index == 0 {
+                        api::MediaStreamType::Video
+                    } else {
+                        api::MediaStreamType::Audio
+                    },
+                    ..Default::default()
+                })
+                .collect(),
+            remux: Some(api::MediaSourceRemuxInfo {
+                source: Some(api::ProbeOrigin::Ffprobe),
+                provider_info: Some(serde_json::json!({"filename": "Show.S01E04.mkv"})),
+            }),
+            ..Default::default()
+        };
+        let sub = |lang: &str| crate::addons::SubtitleInfo {
+            id: lang.into(),
+            url: Some(crate::stream::StreamDescriptor::http(format!(
+                "https://subs.example/{lang}.vtt"
+            ))),
+            lang: Some(lang.into()),
+            is_forced: false,
+            is_hi: false,
+            filename: None,
+            from_trusted: None,
+            ai_translated: None,
+        };
+        let routes = inject_sidecar_subtitles(&mut source, vec![sub("ger")], Some(10));
+        assert_eq!(routes[0].index, 10);
+        append_external_subtitles_from(
+            &mut source,
+            Some(10),
+            &[sub("eng")],
+            &["en".into()],
+            None,
+            Uuid::new_v4(),
+            "key",
+            DEDUP_ON,
+        );
+        let external: Vec<i64> = source
+            .media_streams
+            .iter()
+            .filter(|s| s.is_external)
+            .map(|s| s.index)
+            .collect();
+        assert_eq!(external, [10, 11]);
     }
 
     /// A local sidecar outside the preferred languages is listed, but it must
