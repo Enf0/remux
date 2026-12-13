@@ -56,6 +56,50 @@ pub(crate) fn effective_video_bitrate(
     .unwrap_or(UNKNOWN_SOURCE_VIDEO_BITRATE)
 }
 
+/// How much a re-encode under a size limit shrinks the picture, per side:
+/// the source fitted into `max_width` x `max_height` as the scale filters
+/// do (shape kept, never enlarged). 1.0 when nothing limits it or a size is
+/// unknown.
+pub(crate) fn downscale_factor(
+    source_width: Option<i64>,
+    source_height: Option<i64>,
+    max_width: Option<u32>,
+    max_height: Option<u32>,
+) -> f64 {
+    let ratio = |limit: Option<u32>, side: Option<i64>| match (limit, side) {
+        (Some(limit), Some(side)) if limit > 0 && side > 0 => {
+            Some(f64::from(limit) / side as f64)
+        }
+        _ => None,
+    };
+    [
+        ratio(max_width, source_width),
+        ratio(max_height, source_height),
+    ]
+    .into_iter()
+    .flatten()
+    .fold(1.0_f64, f64::min)
+}
+
+/// The source bitrate a transcode under a size limit starts from, before
+/// the client's caps (`effective_video_bitrate`): scaled by the picture's
+/// per-side shrink, so a 4K source sent as 1080p starts from half its rate
+/// (a quarter of the pixels; bits per pixel can rise as the picture shrinks).
+/// Without this a 1080p TV got a 4K file's 17-23 Mbit/s, more than its
+/// Wi-Fi carried. Never raised; unknown stays unknown.
+pub(crate) fn source_bitrate_for_output(
+    source_bitrate: Option<i64>,
+    factor: f64,
+) -> Option<i64> {
+    source_bitrate.map(|bitrate| {
+        if factor < 1.0 && factor > 0.0 {
+            ((bitrate as f64) * factor).round() as i64
+        } else {
+            bitrate
+        }
+    })
+}
+
 pub async fn detect_hardware_acceleration() -> HardwareAccelerationType {
     let detected = probe_hw_accel().await;
     info!(hw_accel = ?detected, "Hardware acceleration detected");
@@ -2514,17 +2558,8 @@ fn output_resolution(session: &TranscodeSession) -> Option<(i64, i64)> {
     {
         return Some((w, h));
     }
-    let scale = [
-        session
-            .max_width
-            .map(|m| f64::from(m) / w as f64),
-        session
-            .max_height
-            .map(|m| f64::from(m) / h as f64),
-    ]
-    .into_iter()
-    .flatten()
-    .fold(1.0_f64, f64::min);
+    let scale =
+        downscale_factor(Some(w), Some(h), session.max_width, session.max_height);
     if scale >= 1.0 {
         return Some((w, h));
     }
@@ -3777,6 +3812,46 @@ mod tests {
         session.source_audio_codec = Some("truehd".into());
         let playlist = generate_master_playlist(&session);
         assert!(playlist.contains(",mp4a.40.2\""), "playlist: {playlist}");
+    }
+
+    #[test]
+    fn a_downscaled_transcode_starts_from_a_scaled_bitrate() {
+        // 4K sent as 1080p: half per side, half the bitrate.
+        let factor = downscale_factor(Some(3840), Some(2160), Some(1920), Some(1080));
+        assert_eq!(factor, 0.5);
+        assert_eq!(
+            source_bitrate_for_output(Some(16_914_760), factor),
+            Some(8_457_380)
+        );
+        assert_eq!(
+            effective_video_bitrate(
+                source_bitrate_for_output(Some(16_914_760), factor),
+                None,
+                Some(120_000_000)
+            ),
+            8_457_380
+        );
+        // The client's own lower cap still wins.
+        assert_eq!(
+            effective_video_bitrate(
+                source_bitrate_for_output(Some(16_914_760), factor),
+                None,
+                Some(6_000_000)
+            ),
+            6_000_000
+        );
+        // No limit, a limit above the source, or an unknown size: unchanged.
+        assert_eq!(downscale_factor(Some(1920), Some(1080), None, None), 1.0);
+        assert_eq!(
+            downscale_factor(Some(1920), Some(1080), Some(3840), Some(2160)),
+            1.0
+        );
+        assert_eq!(downscale_factor(None, None, Some(1920), Some(1080)), 1.0);
+        assert_eq!(
+            source_bitrate_for_output(Some(9_000_000), 1.0),
+            Some(9_000_000)
+        );
+        assert_eq!(source_bitrate_for_output(None, 0.5), None);
     }
 
     #[test]

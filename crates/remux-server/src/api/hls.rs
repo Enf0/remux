@@ -642,11 +642,24 @@ async fn create_hls_session(
         let session_video_bitrate = if video_codec.is_copy() {
             None
         } else {
+            // A smaller picture than the source's (a 1080p client's 4K
+            // title) starts from a proportionally smaller bitrate.
+            let factor = crate::playback::engine::downscale_factor(
+                source_video_width,
+                source_video_height,
+                q.max_width
+                    .and_then(|v| u32::try_from(v).ok()),
+                q.max_height
+                    .and_then(|v| u32::try_from(v).ok()),
+            );
             Some(crate::playback::engine::effective_video_bitrate(
-                resolved_media
-                    .probe_data
-                    .as_ref()
-                    .and_then(|p| p.video_bitrate()),
+                crate::playback::engine::source_bitrate_for_output(
+                    resolved_media
+                        .probe_data
+                        .as_ref()
+                        .and_then(|p| p.video_bitrate()),
+                    factor,
+                ),
                 q.video_bit_rate
                     .map(i64::from),
                 q.max_streaming_bitrate,
